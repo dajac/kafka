@@ -1514,6 +1514,72 @@ public class CommitRequestManagerTest {
     }
 
     @Test
+    public void testCommitAsyncAfterMemberLeftGroupFailsWithoutSendingRequest() {
+        CommitRequestManager commitRequestManager = create(false, 100);
+        when(coordinatorRequestManager.coordinator()).thenReturn(Optional.of(mockedNode));
+
+        TopicPartition tp = new TopicPartition("topic", 1);
+        subscriptionState.subscribe(singleton(tp.topic()));
+        subscriptionState.assignFromSubscribed(singleton(tp));
+
+        // The member joins the group and then leaves it, so it has no member epoch anymore
+        // while its partitions are still auto-assigned.
+        String memberId = "member1";
+        commitRequestManager.onMemberEpochUpdated(Optional.of(1), memberId);
+        commitRequestManager.onMemberEpochUpdated(Optional.empty(), memberId);
+
+        CompletableFuture<Map<TopicPartition, OffsetAndMetadata>> commitResult =
+            commitRequestManager.commitAsync(Map.of(tp, new OffsetAndMetadata(10)));
+
+        // A member that is not part of the group cannot commit offsets of auto-assigned
+        // partitions: no OffsetCommit request goes out and the commit fails.
+        NetworkClientDelegate.PollResult res = commitRequestManager.poll(time.milliseconds());
+        assertEquals(
+            List.of(),
+            res.unsentRequests.stream()
+                .map(request -> request.requestBuilder().build().data())
+                .collect(Collectors.toList()),
+            "No OffsetCommit request should be sent while the member is not in the group"
+        );
+        assertFutureThrows(CommitFailedException.class, commitResult);
+    }
+
+    @Test
+    public void testCommitSyncRetryAfterMemberLeftGroupFailsWithoutSendingRequest() {
+        CommitRequestManager commitRequestManager = create(false, 100);
+        when(coordinatorRequestManager.coordinator()).thenReturn(Optional.of(mockedNode));
+
+        TopicPartition tp = new TopicPartition("topic", 1);
+        subscriptionState.subscribe(singleton(tp.topic()));
+        subscriptionState.assignFromSubscribed(singleton(tp));
+
+        String memberId = "member1";
+        commitRequestManager.onMemberEpochUpdated(Optional.of(1), memberId);
+
+        // The commit is sent while the member is in the group and fails with a retriable error.
+        CompletableFuture<Map<TopicPartition, OffsetAndMetadata>> commitResult = commitRequestManager.commitSync(
+            Map.of(tp, new OffsetAndMetadata(10)),
+            time.milliseconds() + defaultApiTimeoutMs
+        );
+        completeOffsetCommitRequestWithError(commitRequestManager, Errors.COORDINATOR_LOAD_IN_PROGRESS);
+
+        // The member leaves the group before the retry is due.
+        commitRequestManager.onMemberEpochUpdated(Optional.empty(), memberId);
+        time.sleep(retryBackoffMs);
+
+        // The retry is not sent once the member is not part of the group, and the commit fails.
+        NetworkClientDelegate.PollResult res = commitRequestManager.poll(time.milliseconds());
+        assertEquals(
+            List.of(),
+            res.unsentRequests.stream()
+                .map(request -> request.requestBuilder().build().data())
+                .collect(Collectors.toList()),
+            "No OffsetCommit retry should be sent while the member is not in the group"
+        );
+        assertFutureThrows(CommitFailedException.class, commitResult);
+    }
+
+    @Test
     public void testEnsureCommitSensorRecordsMetric() {
         CommitRequestManager commitRequestManager = create(true, 100);
         when(coordinatorRequestManager.coordinator()).thenReturn(Optional.of(mockedNode));
