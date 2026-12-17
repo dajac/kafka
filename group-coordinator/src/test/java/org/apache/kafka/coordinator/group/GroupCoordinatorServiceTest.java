@@ -83,6 +83,8 @@ import org.apache.kafka.common.network.ClientInformation;
 import org.apache.kafka.common.network.ListenerName;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.Errors;
+import org.apache.kafka.common.record.internal.MemoryRecords;
+import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.requests.RequestContext;
 import org.apache.kafka.common.requests.RequestHeader;
 import org.apache.kafka.common.requests.TransactionResult;
@@ -91,9 +93,13 @@ import org.apache.kafka.common.security.auth.SecurityProtocol;
 import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.LogContext;
+import org.apache.kafka.coordinator.common.runtime.CoordinatorLoader;
+import org.apache.kafka.coordinator.common.runtime.CoordinatorPlayback;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorRecord;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorRuntime;
+import org.apache.kafka.coordinator.common.runtime.CoordinatorRuntimeMetrics;
 import org.apache.kafka.coordinator.common.runtime.MetadataImageBuilder;
+import org.apache.kafka.coordinator.common.runtime.PartitionWriter;
 import org.apache.kafka.coordinator.group.api.streams.StreamsGroupTopologyDescriptionPlugin;
 import org.apache.kafka.coordinator.group.metrics.GroupCoordinatorMetrics;
 import org.apache.kafka.coordinator.group.streams.StreamsGroupDescribeResult;
@@ -119,6 +125,7 @@ import org.apache.kafka.server.share.persister.ReadShareGroupStateSummaryResult;
 import org.apache.kafka.server.share.persister.TopicData;
 import org.apache.kafka.server.util.PartitionMetadataClient;
 import org.apache.kafka.server.util.timer.MockTimer;
+import org.apache.kafka.storage.internals.log.LogConfig;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -137,12 +144,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.apache.kafka.common.requests.ConsumerGroupHeartbeatRequest.LEAVE_GROUP_STATIC_MEMBER_EPOCH;
@@ -151,6 +161,7 @@ import static org.apache.kafka.coordinator.common.runtime.TestUtil.requestContex
 import static org.apache.kafka.coordinator.group.GroupConfigManagerTest.createConfigManager;
 import static org.apache.kafka.server.share.persister.DeleteShareGroupStateParameters.EMPTY_PARAMS;
 import static org.apache.kafka.test.TestUtils.assertFutureThrows;
+import static org.apache.kafka.test.TestUtils.retryOnExceptionWithTimeout;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -158,6 +169,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
@@ -3412,6 +3424,169 @@ public class GroupCoordinatorServiceTest {
             ArgumentMatchers.eq("maybe-cleanup-share-group-state"),
             ArgumentMatchers.any()
         );
+    }
+
+    @Test
+    public void testOffsetsOfTopicDeletedWhileCoordinatorIsLoadingAreDeletedOnceLoaded() throws Exception {
+        var groupId = "grp";
+        var topicId = Uuid.randomUuid();
+        var timer = new MockTimer();
+
+        // The log of the __consumer_offsets partition holds an offset of foo-0 committed
+        // by the group. The load completes when the test completes the load future.
+        var loadFuture = new CompletableFuture<CoordinatorLoader.LoadSummary>();
+        var loader = new CoordinatorLoader<CoordinatorRecord>() {
+            @Override
+            public CompletableFuture<LoadSummary> load(
+                TopicPartition tp,
+                CoordinatorPlayback<CoordinatorRecord> coordinator
+            ) {
+                coordinator.replay(
+                    0L,
+                    RecordBatch.NO_PRODUCER_ID,
+                    RecordBatch.NO_PRODUCER_EPOCH,
+                    GroupCoordinatorRecordHelpers.newOffsetCommitRecord(
+                        groupId,
+                        "foo",
+                        0,
+                        new OffsetAndMetadata(
+                            100L,
+                            OptionalInt.empty(),
+                            "",
+                            timer.time().milliseconds(),
+                            OptionalLong.empty(),
+                            topicId
+                        )
+                    )
+                );
+                coordinator.updateLastWrittenOffset(1L);
+                coordinator.updateLastCommittedOffset(1L);
+                return loadFuture;
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        // The writer appends to the end of the log and advances the high watermark
+        // to the new end of the log right away.
+        var writer = mock(PartitionWriter.class);
+        var listener = new AtomicReference<PartitionWriter.Listener>();
+        var logEndOffset = new AtomicLong(1L);
+        when(writer.config(ArgumentMatchers.any())).thenReturn(new LogConfig(Map.of()));
+        doAnswer(invocation -> {
+            listener.set(invocation.getArgument(1));
+            return null;
+        }).when(writer).registerListener(
+            ArgumentMatchers.any(),
+            ArgumentMatchers.any()
+        );
+        when(writer.append(
+            ArgumentMatchers.any(),
+            ArgumentMatchers.any(),
+            ArgumentMatchers.any(),
+            ArgumentMatchers.anyShort()
+        )).thenAnswer(invocation -> {
+            MemoryRecords records = invocation.getArgument(2);
+            var offset = logEndOffset.addAndGet(records.firstBatch().countOrNull());
+            listener.get().onHighWatermarkUpdated(invocation.getArgument(0), offset);
+            return offset;
+        });
+
+        var service = new GroupCoordinatorService.Builder(1, GroupCoordinatorConfigTest.createConfig(Map.of()))
+            .withWriter(writer)
+            .withLoader(loader)
+            .withTime(timer.time())
+            .withTimer(timer)
+            .withCoordinatorRuntimeMetrics(mock(CoordinatorRuntimeMetrics.class))
+            .withGroupCoordinatorMetrics(new GroupCoordinatorMetrics())
+            .withGroupConfigManager(createConfigManager())
+            .withPersister(new NoOpStatePersister())
+            .withAuthorizerPlugin(Optional.empty())
+            .withPartitionMetadataClient(mock(PartitionMetadataClient.class))
+            .build();
+
+        try {
+            var image = new MetadataImageBuilder()
+                .addTopic(topicId, "foo", 1)
+                .build();
+            service.startup(() -> 1);
+            service.onMetadataUpdate(
+                new MetadataDelta.Builder()
+                    .setImage(image)
+                    .build(),
+                image
+            );
+
+            // The coordinator starts loading.
+            service.onElection(0, 10);
+
+            // Delete foo while the coordinator is loading.
+            var delta = new MetadataDelta.Builder()
+                .setImage(image)
+                .build();
+            delta.replay(new RemoveTopicRecord().setTopicId(topicId));
+            service.onMetadataUpdate(delta, delta.apply(new MetadataProvenance(1, 0, 0L, true)));
+
+            var fetchOffsetsRequest = new OffsetFetchRequestData.OffsetFetchRequestGroup()
+                .setGroupId(groupId)
+                .setTopics(List.of(new OffsetFetchRequestData.OffsetFetchRequestTopics()
+                    .setName("foo")
+                    .setPartitionIndexes(List.of(0))
+                ));
+            var fetchAllOffsetsRequest = new OffsetFetchRequestData.OffsetFetchRequestGroup()
+                .setGroupId(groupId)
+                .setTopics(null);
+
+            // The coordinator is still loading after the deletion of foo.
+            assertFutureThrows(
+                CoordinatorLoadInProgressException.class,
+                service.fetchOffsets(
+                    requestContext(ApiKeys.OFFSET_FETCH),
+                    fetchAllOffsetsRequest,
+                    false
+                )
+            );
+
+            loadFuture.complete(null);
+
+            // Once the coordinator has loaded, it returns no offset for foo, whether
+            // foo is fetched by name or with all the offsets of the group.
+            retryOnExceptionWithTimeout(() -> {
+                assertEquals(
+                    new OffsetFetchResponseData.OffsetFetchResponseGroup()
+                        .setGroupId(groupId)
+                        .setTopics(List.of(new OffsetFetchResponseData.OffsetFetchResponseTopics()
+                            .setName("foo")
+                            .setPartitions(List.of(new OffsetFetchResponseData.OffsetFetchResponsePartitions()
+                                .setPartitionIndex(0)
+                                .setCommittedOffset(-1L)
+                                .setCommittedLeaderEpoch(-1)
+                                .setMetadata("")
+                            ))
+                        )),
+                    service.fetchOffsets(
+                        requestContext(ApiKeys.OFFSET_FETCH),
+                        fetchOffsetsRequest,
+                        false
+                    ).get(5, TimeUnit.SECONDS),
+                    "The offset of the deleted topic foo must not be returned when foo is fetched by name."
+                );
+                assertEquals(
+                    new OffsetFetchResponseData.OffsetFetchResponseGroup()
+                        .setGroupId(groupId)
+                        .setTopics(List.of()),
+                    service.fetchOffsets(
+                        requestContext(ApiKeys.OFFSET_FETCH),
+                        fetchAllOffsetsRequest,
+                        false
+                    ).get(5, TimeUnit.SECONDS),
+                    "The offset of the deleted topic foo must not be returned with all the offsets of the group."
+                );
+            });
+        } finally {
+            service.shutdown();
+        }
     }
 
     @Test
