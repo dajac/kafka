@@ -18997,6 +18997,101 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
+    public void testClassicProtocolMemberReplacingLastStaticConsumerProtocolMemberIsNamedLeader() throws Exception {
+        String groupId = "group-id";
+        String oldMemberId = Uuid.randomUuid().toString();
+        String instanceId = "instance-id";
+
+        Uuid fooTopicId = Uuid.randomUuid();
+        String fooTopicName = "foo";
+
+        // The static member uses the consumer protocol, is the only member of the group and
+        // is reconciled with the target assignment of the current group epoch.
+        ConsumerGroupMember oldMember = new ConsumerGroupMember.Builder(oldMemberId)
+            .setInstanceId(instanceId)
+            .setState(MemberState.STABLE)
+            .setMemberEpoch(10)
+            .setPreviousMemberEpoch(9)
+            .setClientId(DEFAULT_CLIENT_ID)
+            .setClientHost(DEFAULT_CLIENT_ADDRESS.toString())
+            .setSubscribedTopicNames(List.of(fooTopicName))
+            .setRebalanceTimeoutMs(45000)
+            .setAssignedPartitions(toAssignmentWithEpochs(mkAssignment(
+                mkTopicAssignment(fooTopicId, 0, 1, 2, 3)), 10))
+            .build();
+
+        CoordinatorMetadataImage metadataImage = new MetadataImageBuilder()
+            .addTopic(fooTopicId, fooTopicName, 4)
+            .buildCoordinatorMetadataImage();
+
+        GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
+            .withConfig(GroupCoordinatorConfig.CONSUMER_GROUP_MIGRATION_POLICY_CONFIG, ConsumerGroupMigrationPolicy.DOWNGRADE.toString())
+            .withMetadataImage(metadataImage)
+            .withConsumerGroup(new ConsumerGroupBuilder(groupId, 10)
+                .withMember(oldMember)
+                .withAssignment(oldMemberId, mkAssignment(
+                    mkTopicAssignment(fooTopicId, 0, 1, 2, 3)))
+                .withAssignmentEpoch(10)
+                .withMetadataHash(computeGroupHash(Map.of(
+                    fooTopicName, computeTopicHash(fooTopicName, metadataImage)
+                ))))
+            .build();
+
+        // A member of the classic protocol with the same instance id and the same subscription
+        // joins with a JoinGroup version that supports skipping the assignment.
+        byte[] subscriptionMetadata = Utils.toArray(ConsumerProtocol.serializeSubscription(
+            new ConsumerPartitionAssignor.Subscription(List.of(fooTopicName))
+        ));
+        JoinGroupRequestData.JoinGroupRequestProtocolCollection protocols =
+            new JoinGroupRequestData.JoinGroupRequestProtocolCollection(1);
+        protocols.add(new JoinGroupRequestProtocol()
+            .setName("range")
+            .setMetadata(subscriptionMetadata));
+        JoinGroupRequestData joinRequest = new GroupMetadataManagerTestContext.JoinGroupRequestBuilder()
+            .withGroupId(groupId)
+            .withMemberId(UNKNOWN_MEMBER_ID)
+            .withGroupInstanceId(instanceId)
+            .withProtocolType(ConsumerProtocol.PROTOCOL_TYPE)
+            .withProtocols(protocols)
+            .build();
+        GroupMetadataManagerTestContext.JoinResult result = context.sendClassicGroupJoin(
+            joinRequest,
+            true,
+            true
+        );
+        result.appendFuture.complete(null);
+        JoinGroupResponseData response = result.joinFuture.get();
+        String newMemberId = response.memberId();
+
+        // The group is converted to a classic group without a rebalance, in which the joining
+        // member is the only member and the leader.
+        ClassicGroup classicGroup = context.groupMetadataManager.getOrMaybeCreateClassicGroup(groupId, false);
+        assertTrue(classicGroup.isInState(STABLE));
+        assertEquals(newMemberId, classicGroup.leaderOrNull());
+
+        // The response names the joining member as the leader and carries the metadata of the
+        // members, so that the leader monitors the metadata of the subscribed topics. Like the
+        // response to a static member that replaces the leader of a stable classic group, it
+        // skips the assignment because the group keeps its current assignment.
+        assertEquals(
+            new JoinGroupResponseData()
+                .setMemberId(newMemberId)
+                .setGenerationId(10)
+                .setProtocolType(ConsumerProtocol.PROTOCOL_TYPE)
+                .setProtocolName("range")
+                .setLeader(newMemberId)
+                .setSkipAssignment(true)
+                .setMembers(List.of(
+                    new JoinGroupResponseMember()
+                        .setMemberId(newMemberId)
+                        .setGroupInstanceId(instanceId)
+                        .setMetadata(subscriptionMetadata)
+                )),
+            response
+        );
+    }
+
+    @Test
     public void testJoiningConsumerGroupThrowsExceptionIfGroupOverMaxSize() {
         String groupId = "group-id";
         String memberId = Uuid.randomUuid().toString();
