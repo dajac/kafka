@@ -1677,6 +1677,16 @@ project(':group-coordinator') {
     enabled = false
   }
 
+  test {
+    // The heartbeat simulation tests read their parameters from the heartbeat.sim.* properties.
+    project.properties.findAll { it.key.startsWith("heartbeat.sim.") }.each { name, value ->
+      systemProperty(name, value)
+    }
+    // The simulation classifies the exceptions of the clients by their stack traces, which the
+    // JIT drops from the implicit exceptions that it throws often.
+    jvmArgs '-XX:-OmitStackTraceInFastThrow'
+  }
+
   checkstyle {
     configProperties = checkstyleConfigProperties("import-control-group-coordinator.xml")
   }
